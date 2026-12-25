@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#111827" />
+  <title>Pocket Log</title>
+  <link rel="manifest" href="manifest.json" />
+  <style>
+    :root { color-scheme: light; }
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; }
+    form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+    form .full { grid-column: 1 / -1; }
+    label.field { display: grid; gap: 4px; font-size: 13px; color: #374151; }
+    input, select, button { padding: 10px; font-size: 15px; border-radius: 8px; border: 1px solid #cbd5e1; }
+    button { background: #111827; color: #fff; border-color: #111827; cursor: pointer; }
+    button.secondary { background: #fff; color: #111827; }
+    .toolbar, .summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+    .summary { justify-content: space-between; padding: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+    ul { list-style: none; padding: 0; display: grid; gap: 8px; }
+    li { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; border: 1px solid #d1d5db; padding: 12px; border-radius: 8px; }
+    .meta { font-size: 13px; color: #4b5563; margin-top: 4px; }
+    .badge { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #e5e7eb; color: #111827; margin-right: 6px; }
+    .amount { font-weight: 700; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <h1>Pocket Log</h1>
+
+  <form id="entry-form">
+    <label class="field">
+      Date
+      <input id="date-input" type="date" required />
+    </label>
+
+    <label class="field">
+      Number / Amount
+      <input id="amount-input" type="number" step="any" placeholder="0" required />
+    </label>
+
+    <label class="field">
+      Category
+      <select id="category-input">
+        <option value="General">General</option>
+        <option value="Study">Study</option>
+        <option value="Health">Health</option>
+        <option value="Spending">Spending</option>
+        <option value="Work">Work</option>
+      </select>
+    </label>
+
+    <label class="field">
+      Filter View
+      <select id="filter-category">
+        <option value="ALL">All categories</option>
+        <option value="General">General</option>
+        <option value="Study">Study</option>
+        <option value="Health">Health</option>
+        <option value="Spending">Spending</option>
+        <option value="Work">Work</option>
+      </select>
+    </label>
+
+    <label class="field full">
+      Note
+      <input id="note-input" type="text" placeholder="Optional details..." />
+    </label>
+
+    <div class="full">
+      <button type="submit">Save Entry</button>
+    </div>
+  </form>
+
+  <div class="summary">
+    <span id="summary-count">0 entries</span>
+    <strong id="summary-total">Total: 0</strong>
+  </div>
+
+  <div class="toolbar">
+    <button id="export-btn" class="secondary" type="button">Export JSON</button>
+    <button id="import-trigger" class="secondary" type="button">Import JSON</button>
+    <input id="import-input" type="file" accept="application/json" hidden />
+  </div>
+
+  <ul id="entries"></ul>
+
+  <script>
+    const DB_NAME = 'pocket_log_db';
+    const STORE = 'entries';
+    const todayIso = () => new Date().toISOString().slice(0, 10);
+
+    document.getElementById('date-input').value = todayIso();
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          const store = db.objectStoreNames.contains(STORE)
+            ? req.transaction.objectStore(STORE)
+            : db.createObjectStore(STORE, { keyPath: 'id' });
+          if (!store.indexNames.contains('by_category')) store.createIndex('by_category', 'category');
+          if (!store.indexNames.contains('by_date')) store.createIndex('by_date', 'date');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function normalizeEntry(raw) {
+      const amount = Number(raw.amount);
+      return {
+        id: raw.id || crypto.randomUUID(),
+        date: typeof raw.date === 'string' && raw.date ? raw.date : todayIso(),
+        amount: Number.isFinite(amount) ? amount : 0,
+        category: typeof raw.category === 'string' && raw.category ? raw.category : 'General',
+        note: typeof raw.note === 'string' ? raw.note : (typeof raw.text === 'string' ? raw.text : ''),
+        createdAt: Number(raw.createdAt) || Date.now()
+      };
+    }
+
+    async function getAllEntries() {
+      const db = await openDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readonly');
+        const req = tx.objectStore(STORE).getAll();
+        req.onsuccess = () => {
+          const normalized = req.result.map(normalizeEntry);
+          normalized.sort((a, b) => (b.date.localeCompare(a.date)) || (b.createdAt - a.createdAt));
+          resolve(normalized);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function putEntry(entry) {
+      const db = await openDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).put(normalizeEntry(entry));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function deleteEntry(id) {
+      const db = await openDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    function formatNumber(n) {
+      return Number.isInteger(n) ? String(n) : n.toFixed(2);
+    }
+
+    async function render() {
+      const filter = document.getElementById('filter-category').value;
+      const allRows = await getAllEntries();
+      const rows = filter === 'ALL' ? allRows : allRows.filter((r) => r.category === filter);
+
+      const total = rows.reduce((sum, r) => sum + r.amount, 0);
+      document.getElementById('summary-count').textContent =
+        `${rows.length} ${rows.length === 1 ? 'entry' : 'entries'}`;
+      document.getElementById('summary-total').textContent = `Total: ${formatNumber(total)}`;
+
+      const list = document.getElementById('entries');
+      list.innerHTML = '';
+
+      for (const row of rows) {
+        const li = document.createElement('li');
+
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = row.category;
+        const dateEl = document.createElement('span');
+        dateEl.textContent = row.date;
+        title.append(badge, dateEl);
+
+        const note = document.createElement('div');
+        note.className = 'meta';
+        note.textContent = row.note || '(no note)';
+        left.append(title, note);
+
+        const right = document.createElement('div');
+        right.style.display = 'flex';
+        right.style.gap = '8px';
+        right.style.alignItems = 'center';
+
+        const amt = document.createElement('span');
+        amt.className = 'amount';
+        amt.textContent = formatNumber(row.amount);
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'secondary';
+        del.textContent = 'Delete';
+        del.onclick = async () => { await deleteEntry(row.id); render(); };
+
+        right.append(amt, del);
+        li.append(left, right);
+        list.append(li);
+      }
+    }
+
+    document.getElementById('entry-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await putEntry({
+        id: crypto.randomUUID(),
+        date: document.getElementById('date-input').value,
+        amount: document.getElementById('amount-input').value,
+        category: document.getElementById('category-input').value,
+        note: document.getElementById('note-input').value.trim(),
+        createdAt: Date.now()
+      });
+      document.getElementById('amount-input').value = '';
+      document.getElementById('note-input').value = '';
+      render();
+    });
+
+    document.getElementById('filter-category').addEventListener('change', render);
+
+    document.getElementById('export-btn').addEventListener('click', async () => {
+      const payload = {
+        app: 'pocket-log',
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        entries: await getAllEntries()
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pocket-log-v2-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    const importInput = document.getElementById('import-input');
+    document.getElementById('import-trigger').addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', async () => {
+      const file = importInput.files?.[0];
+      if (!file) return;
+      const parsed = JSON.parse(await file.text());
+      const items = Array.isArray(parsed) ? parsed : parsed.entries;
+      if (!Array.isArray(items)) return alert('Invalid backup JSON');
+      for (const item of items) {
+        if (item && typeof item === 'object') await putEntry(item);
+      }
+      importInput.value = '';
+      render();
+    });
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+
+    render();
+  </script>
+</body>
+</html>
